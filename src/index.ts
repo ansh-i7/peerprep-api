@@ -55,6 +55,7 @@ app.get('/match/:userId', async (req, res) => {
     .from('profiles')
     .select('*')
     .eq('subject', myProfile.subject)
+    .eq('available_date', myProfile.available_date)
     .neq('id', userId)
     .lte('available_from', myProfile.available_to)
     .gte('available_to', myProfile.available_from)
