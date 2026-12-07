@@ -46,26 +46,28 @@ app.get('/match/:userId', async (req, res) => {
     return res.status(404).json({ matched: false, error: 'Profile not found' })
   }
 
-  // Check if already matched
-  const { data: existingMatch } = await supabase
+  // Look at past matches, newest first, and return one only if it's still compatible
+  const { data: pastMatches } = await supabase
     .from('matches')
     .select('*')
     .or(`user_a.eq.${userId},user_b.eq.${userId}`)
-    .eq('subject', myProfile.subject)
-    .maybeSingle()
+    .order('created_at', { ascending: false })
+    .limit(10)
 
-  if (existingMatch) {
-    const partnerId = existingMatch.user_a === userId ? existingMatch.user_b : existingMatch.user_a
+  for (const m of pastMatches ?? []) {
+    const partnerId = m.user_a === userId ? m.user_b : m.user_a
     const { data: partnerProfile } = await supabase
       .from('profiles')
       .select('*')
       .eq('id', partnerId)
       .single()
 
-    return res.json({ matched: true, match: existingMatch, partner: partnerProfile })
+    if (partnerProfile && isCompatible(myProfile, partnerProfile)) {
+      return res.json({ matched: true, match: m, partner: partnerProfile })
+    }
   }
 
-  // Find a candidate: same subject, overlapping time, not self
+  // Find a candidate: same subject, same date, overlapping time, not self
   const { data: candidates, error: candError } = await supabase
     .from('profiles')
     .select('*')
