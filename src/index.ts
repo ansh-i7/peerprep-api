@@ -9,6 +9,21 @@ const app = express()
 app.use(cors())
 app.use(express.json())
 
+type Profile = {
+  id: string
+  subject: string
+  available_date: string
+  available_from: string
+  available_to: string
+}
+
+// Two people are compatible if subject and date match and their time windows overlap
+const isCompatible = (a: Profile, b: Profile) =>
+  a.subject === b.subject &&
+  a.available_date === b.available_date &&
+  a.available_from <= b.available_to &&
+  a.available_to >= b.available_from
+
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'PeerPrep API is running' })
 })
