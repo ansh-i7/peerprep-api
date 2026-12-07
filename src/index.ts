@@ -67,6 +67,11 @@ app.get('/match/:userId', async (req, res) => {
     }
   }
 
+  // A busy user doesn't get new matches (existing ones above are still shown)
+  if (myProfile.status === 'busy') {
+    return res.json({ matched: false, busy: true })
+  }
+
   // Find a candidate: same subject, same date, overlapping time, available, not self
   const { data: candidates, error: candError } = await supabase
     .from('profiles')
