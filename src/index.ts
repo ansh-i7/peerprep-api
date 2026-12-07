@@ -13,6 +13,7 @@ type Profile = {
   id: string
   display_name: string
   subject: string
+  subject_key: string
   status: string
   available_date: string
   available_from: string
@@ -21,7 +22,7 @@ type Profile = {
 
 // Two people are compatible if subject and date match and their time windows overlap
 const isCompatible = (a: Profile, b: Profile) =>
-  a.subject === b.subject &&
+  a.subject_key === b.subject_key &&
   a.available_date === b.available_date &&
   a.available_from <= b.available_to &&
   a.available_to >= b.available_from
@@ -87,7 +88,7 @@ app.get('/candidates/:userId', async (req, res) => {
   const { data: found, error: candError } = await supabase
     .from('profiles')
     .select('*')
-    .eq('subject', myProfile.subject)
+    .eq('subject_key', myProfile.subject_key)
     .eq('available_date', myProfile.available_date)
     .eq('status', 'available')
     .neq('id', userId)
