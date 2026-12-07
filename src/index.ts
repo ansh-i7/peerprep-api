@@ -11,7 +11,9 @@ app.use(express.json())
 
 type Profile = {
   id: string
+  display_name: string
   subject: string
+  status: string
   available_date: string
   available_from: string
   available_to: string
@@ -32,10 +34,10 @@ app.get('/', (req, res) => {
   res.json({ message: 'PeerPrep API — see /health for status' })
 })
 
-app.get('/match/:userId', async (req, res) => {
+// List everyone the user can connect with, plus their still-valid existing matches
+app.get('/candidates/:userId', async (req, res) => {
   const { userId } = req.params
 
-  // Get the requesting user's profile
   const { data: myProfile, error: myError } = await supabase
     .from('profiles')
     .select('*')
@@ -43,37 +45,46 @@ app.get('/match/:userId', async (req, res) => {
     .single()
 
   if (myError || !myProfile) {
-    return res.status(404).json({ matched: false, error: 'Profile not found' })
+    return res.status(404).json({ error: 'Profile not found' })
   }
 
-  // Look at past matches, newest first, and return one only if it's still compatible
+  // Existing matches, newest first
   const { data: pastMatches } = await supabase
     .from('matches')
     .select('*')
     .or(`user_a.eq.${userId},user_b.eq.${userId}`)
     .order('created_at', { ascending: false })
-    .limit(10)
+    .limit(20)
 
+  const partnerIds = (pastMatches ?? []).map((m) =>
+    m.user_a === userId ? m.user_b : m.user_a
+  )
+
+  let partnerProfiles: Profile[] = []
+  if (partnerIds.length > 0) {
+    const { data } = await supabase.from('profiles').select('*').in('id', partnerIds)
+    partnerProfiles = data ?? []
+  }
+
+  // Keep only matches that are still compatible, one per partner
+  const seen = new Set<string>()
+  const matches: { match: any; partner: Profile }[] = []
   for (const m of pastMatches ?? []) {
     const partnerId = m.user_a === userId ? m.user_b : m.user_a
-    const { data: partnerProfile } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', partnerId)
-      .single()
-
-    if (partnerProfile && isCompatible(myProfile, partnerProfile)) {
-      return res.json({ matched: true, match: m, partner: partnerProfile })
+    const partner = partnerProfiles.find((p) => p.id === partnerId)
+    if (partner && !seen.has(partnerId) && isCompatible(myProfile, partner)) {
+      seen.add(partnerId)
+      matches.push({ match: m, partner })
     }
   }
 
-  // A busy user doesn't get new matches (existing ones above are still shown)
+  // A busy user sees their existing matches but no new people
   if (myProfile.status === 'busy') {
-    return res.json({ matched: false, busy: true })
+    return res.json({ busy: true, matches, candidates: [] })
   }
 
-  // Find a candidate: same subject, same date, overlapping time, available, not self
-  const { data: candidates, error: candError } = await supabase
+  // Everyone available with the same subject and date and an overlapping time window
+  const { data: found, error: candError } = await supabase
     .from('profiles')
     .select('*')
     .eq('subject', myProfile.subject)
@@ -83,23 +94,70 @@ app.get('/match/:userId', async (req, res) => {
     .lte('available_from', myProfile.available_to)
     .gte('available_to', myProfile.available_from)
 
-  if (candError || !candidates || candidates.length === 0) {
-    return res.json({ matched: false })
+  if (candError) {
+    return res.status(500).json({ error: candError.message })
   }
 
-  const partner = candidates[0]
+  const candidates = (found ?? []).filter((p) => !seen.has(p.id))
+  return res.json({ busy: false, matches, candidates })
+})
+
+// Connect with the partner the user picked
+app.post('/matches', async (req, res) => {
+  const { user_id, partner_id } = req.body
+
+  if (!user_id || !partner_id || user_id === partner_id) {
+    return res.status(400).json({ error: 'user_id and a different partner_id are required' })
+  }
+
+  const { data: profiles, error: profError } = await supabase
+    .from('profiles')
+    .select('*')
+    .in('id', [user_id, partner_id])
+
+  if (profError) {
+    return res.status(500).json({ error: profError.message })
+  }
+
+  const me = profiles?.find((p) => p.id === user_id)
+  const partner = profiles?.find((p) => p.id === partner_id)
+
+  if (!me || !partner) {
+    return res.status(404).json({ error: 'Profile not found' })
+  }
+  if (me.status === 'busy') {
+    return res.status(400).json({ error: 'You are marked as busy' })
+  }
+  if (partner.status === 'busy' || !isCompatible(me, partner)) {
+    return res.status(409).json({ error: 'This person is no longer available for your subject, date and time' })
+  }
+
+  // Reuse an existing match between the pair instead of creating a duplicate
+  const { data: existing } = await supabase
+    .from('matches')
+    .select('*')
+    .or(
+      `and(user_a.eq.${user_id},user_b.eq.${partner_id}),and(user_a.eq.${partner_id},user_b.eq.${user_id})`
+    )
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (existing) {
+    return res.json({ match: existing, partner })
+  }
 
   const { data: newMatch, error: matchError } = await supabase
     .from('matches')
-    .insert({ user_a: userId, user_b: partner.id, subject: myProfile.subject })
+    .insert({ user_a: user_id, user_b: partner_id, subject: me.subject })
     .select()
     .single()
 
   if (matchError) {
-    return res.status(500).json({ matched: false, error: matchError.message })
+    return res.status(500).json({ error: matchError.message })
   }
 
-  return res.json({ matched: true, match: newMatch, partner })
+  return res.json({ match: newMatch, partner })
 })
 
 const PORT = process.env.PORT || 4000
