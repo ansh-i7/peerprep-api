@@ -67,12 +67,13 @@ app.get('/match/:userId', async (req, res) => {
     }
   }
 
-  // Find a candidate: same subject, same date, overlapping time, not self
+  // Find a candidate: same subject, same date, overlapping time, available, not self
   const { data: candidates, error: candError } = await supabase
     .from('profiles')
     .select('*')
     .eq('subject', myProfile.subject)
     .eq('available_date', myProfile.available_date)
+    .eq('status', 'available')
     .neq('id', userId)
     .lte('available_from', myProfile.available_to)
     .gte('available_to', myProfile.available_from)
