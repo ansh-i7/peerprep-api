@@ -379,6 +379,97 @@ app.patch('/requests/:id', async (req, res) => {
   return res.json({ request: updated, match })
 })
 
+// Everything the dashboard needs in one request
+app.get('/dashboard/:userId', async (req, res) => {
+  const { userId } = req.params
+
+  const { data: myProfile } = await supabase
+    .from('profiles')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle()
+
+  if (!myProfile) {
+    return res.status(404).json({ error: 'Profile not found' })
+  }
+
+  const { data: pastMatches } = await supabase
+    .from('matches')
+    .select('*')
+    .or(`user_a.eq.${userId},user_b.eq.${userId}`)
+    .order('created_at', { ascending: false })
+    .limit(20)
+
+  const { data: reqs } = await supabase
+    .from('connection_requests')
+    .select('*')
+    .or(`from_user.eq.${userId},to_user.eq.${userId}`)
+    .order('created_at', { ascending: false })
+    .limit(30)
+
+  // Load every other person's profile once
+  const otherIds = new Set<string>()
+  for (const m of pastMatches ?? []) otherIds.add(m.user_a === userId ? m.user_b : m.user_a)
+  for (const r of reqs ?? []) otherIds.add(r.from_user === userId ? r.to_user : r.from_user)
+
+  let others: Profile[] = []
+  if (otherIds.size > 0) {
+    const { data } = await supabase.from('profiles').select('*').in('id', Array.from(otherIds))
+    others = data ?? []
+  }
+  const nameOf = (id: string) => others.find((p) => p.id === id)?.display_name ?? 'Someone'
+
+  // Active matches: still compatible with current profiles, one per partner
+  const seen = new Set<string>()
+  const matches: { match: any; partner: Profile; window: { from: string; to: string } }[] = []
+  for (const m of pastMatches ?? []) {
+    const partnerId = m.user_a === userId ? m.user_b : m.user_a
+    const partner = others.find((p) => p.id === partnerId)
+    if (partner && !seen.has(partnerId) && isCompatible(myProfile, partner)) {
+      seen.add(partnerId)
+      matches.push({
+        match: m,
+        partner,
+        // the time both people are free
+        window: {
+          from: myProfile.available_from > partner.available_from ? myProfile.available_from : partner.available_from,
+          to: myProfile.available_to < partner.available_to ? myProfile.available_to : partner.available_to,
+        },
+      })
+    }
+  }
+
+  const pendingRequests = (reqs ?? []).filter(
+    (r) => r.to_user === userId && r.status === 'pending'
+  ).length
+
+  // Recent activity, newest first
+  const activity = (reqs ?? [])
+    .map((r) => {
+      const incoming = r.to_user === userId
+      const other = nameOf(incoming ? r.from_user : r.to_user)
+      let text: string
+      let at: string = r.created_at
+      if (r.status === 'pending') {
+        text = incoming ? `${other} sent you a request` : `You sent a request to ${other}`
+      } else {
+        at = r.responded_at ?? r.created_at
+        const verb = r.status === 'accepted' ? 'accepted' : 'declined'
+        text = incoming ? `You ${verb} ${other}'s request` : `${other} ${verb} your request`
+      }
+      return { id: r.id, text, at: withZone(at) }
+    })
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    .slice(0, 6)
+
+  return res.json({
+    profile: myProfile,
+    stats: { activeMatches: matches.length, pendingRequests },
+    matches,
+    activity,
+  })
+})
+
 const PORT = process.env.PORT || 4000
 
 app.listen(PORT, () => {
