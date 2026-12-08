@@ -116,7 +116,7 @@ app.get('/candidates/:userId', async (req, res) => {
 
   // A busy user sees existing matches but no new people
   if (myProfile.status === 'busy') {
-    return res.json({ busy: true, matches, candidates: [], incomingCount })
+    return res.json({ busy: true, matches, candidates: [], incomingCount, profile: myProfile })
   }
 
   const { data: found, error: candError } = await supabase
@@ -137,7 +137,7 @@ app.get('/candidates/:userId', async (req, res) => {
     .filter((p) => !seen.has(p.id))
     .map((p) => ({ ...p, request_state: requestState(p.id) }))
 
-  return res.json({ busy: false, matches, candidates, incomingCount })
+    return res.json({ busy: false, matches, candidates, incomingCount, profile: myProfile })
 })
 
 app.get('/messages/:matchId', async (req, res) => {
