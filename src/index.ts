@@ -160,6 +160,8 @@ app.get('/messages/:matchId', async (req, res) => {
   return res.json({ messages: data })
 })
 
+//connection approval/decline
+
 // Send a connection request
 app.post('/requests', async (req, res) => {
   const { from_user, to_user } = req.body
