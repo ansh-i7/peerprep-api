@@ -140,6 +140,10 @@ app.get('/candidates/:userId', async (req, res) => {
 app.get('/messages/:matchId', async (req, res) => {
   const { matchId } = req.params
   const { since } = req.query
+  
+  if (since && Number.isNaN(Date.parse(since as string))) {
+    return res.status(400).json({ error: 'since must be a valid timestamp' })
+  }
 
   let query = supabase
     .from('messages')
