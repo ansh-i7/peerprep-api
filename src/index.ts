@@ -160,6 +160,195 @@ app.get('/messages/:matchId', async (req, res) => {
   return res.json({ messages: data })
 })
 
+// Send a connection request
+app.post('/requests', async (req, res) => {
+  const { from_user, to_user } = req.body
+
+  if (!from_user || !to_user || from_user === to_user) {
+    return res.status(400).json({ error: 'from_user and a different to_user are required' })
+  }
+
+  const { data: profiles, error: profError } = await supabase
+    .from('profiles')
+    .select('*')
+    .in('id', [from_user, to_user])
+
+  if (profError) return res.status(500).json({ error: profError.message })
+
+  const me = profiles?.find((p) => p.id === from_user)
+  const other = profiles?.find((p) => p.id === to_user)
+
+  if (!me || !other) return res.status(404).json({ error: 'Profile not found' })
+  if (me.status === 'busy') return res.status(400).json({ error: 'You are marked as busy' })
+  if (other.status === 'busy' || !isCompatible(me, other)) {
+    return res.status(409).json({ error: 'This person is no longer available for your subject, date and time' })
+  }
+
+  // Already matched? Just return the match
+  const existingMatch = await findMatch(from_user, to_user)
+  if (existingMatch) return res.json({ match: existingMatch })
+
+  const { data: existingReqs } = await supabase
+    .from('connection_requests')
+    .select('*')
+    .or(
+      `and(from_user.eq.${from_user},to_user.eq.${to_user}),and(from_user.eq.${to_user},to_user.eq.${from_user})`
+    )
+
+  const sameDirection = existingReqs?.find((r) => r.from_user === from_user)
+  const reverse = existingReqs?.find((r) => r.from_user === to_user)
+
+  // They already requested me: sending one back counts as accepting theirs
+  if (reverse && reverse.status === 'pending') {
+    const { data: newMatch, error: matchError } = await supabase
+      .from('matches')
+      .insert({ user_a: to_user, user_b: from_user, subject: me.subject })
+      .select()
+      .single()
+
+    if (matchError) return res.status(500).json({ error: matchError.message })
+
+    await supabase
+      .from('connection_requests')
+      .update({ status: 'accepted', match_id: newMatch.id, responded_at: new Date().toISOString() })
+      .eq('id', reverse.id)
+
+    return res.json({ match: newMatch })
+  }
+
+  if (sameDirection) {
+    const msg =
+      sameDirection.status === 'declined'
+        ? 'This person declined your request'
+        : 'You already sent a request to this person'
+    return res.status(409).json({ error: msg })
+  }
+
+  const { data: request, error: insertError } = await supabase
+    .from('connection_requests')
+    .insert({ from_user, to_user })
+    .select()
+    .single()
+
+  if (insertError) return res.status(500).json({ error: insertError.message })
+
+  return res.status(201).json({ request })
+})
+
+// List all requests for a user, with the other person's profile
+app.get('/requests/:userId', async (req, res) => {
+  const { userId } = req.params
+
+  const { data: rows, error } = await supabase
+    .from('connection_requests')
+    .select('*')
+    .or(`from_user.eq.${userId},to_user.eq.${userId}`)
+    .order('created_at', { ascending: false })
+    .limit(100)
+
+  if (error) return res.status(500).json({ error: error.message })
+
+  const otherIds = Array.from(
+    new Set((rows ?? []).map((r) => (r.from_user === userId ? r.to_user : r.from_user)))
+  )
+
+  let others: Profile[] = []
+  if (otherIds.length > 0) {
+    const { data } = await supabase.from('profiles').select('*').in('id', otherIds)
+    others = data ?? []
+  }
+
+  const withProfiles = (rows ?? []).map((r) => {
+    const otherId = r.from_user === userId ? r.to_user : r.from_user
+    return {
+      ...r,
+      direction: r.to_user === userId ? 'incoming' : 'outgoing',
+      other: others.find((p) => p.id === otherId) ?? null,
+    }
+  })
+
+  return res.json({
+    incoming: withProfiles.filter((r) => r.direction === 'incoming'),
+    outgoing: withProfiles.filter((r) => r.direction === 'outgoing'),
+  })
+})
+
+// Accept or decline a request (only the receiver can)
+app.patch('/requests/:id', async (req, res) => {
+  const { id } = req.params
+  const { user_id, action } = req.body
+
+  if (!user_id || !['accept', 'decline'].includes(action)) {
+    return res.status(400).json({ error: 'user_id and action (accept or decline) are required' })
+  }
+
+  const { data: request } = await supabase
+    .from('connection_requests')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle()
+
+  if (!request) return res.status(404).json({ error: 'Request not found' })
+  if (request.to_user !== user_id) {
+    return res.status(403).json({ error: 'Only the person who received the request can respond' })
+  }
+  if (request.status !== 'pending') {
+    return res.status(409).json({ error: 'This request was already answered' })
+  }
+
+  if (action === 'decline') {
+    const { data, error } = await supabase
+      .from('connection_requests')
+      .update({ status: 'declined', responded_at: new Date().toISOString() })
+      .eq('id', id)
+      .select()
+      .single()
+
+    if (error) return res.status(500).json({ error: error.message })
+    return res.json({ request: data })
+  }
+
+  // Accept: re-check that both people are still compatible
+  const { data: profiles } = await supabase
+    .from('profiles')
+    .select('*')
+    .in('id', [request.from_user, request.to_user])
+
+  const sender = profiles?.find((p) => p.id === request.from_user)
+  const me = profiles?.find((p) => p.id === request.to_user)
+
+  if (!sender || !me) return res.status(404).json({ error: 'Profile not found' })
+  if (me.status === 'busy') {
+    return res.status(400).json({ error: 'You are marked as busy. Switch to Available to accept.' })
+  }
+  if (sender.status === 'busy' || !isCompatible(me, sender)) {
+    return res.status(409).json({ error: 'This person is no longer available for your subject, date and time' })
+  }
+
+  let match = await findMatch(request.from_user, request.to_user)
+  if (!match) {
+    const { data: newMatch, error: matchError } = await supabase
+      .from('matches')
+      .insert({ user_a: request.from_user, user_b: request.to_user, subject: me.subject })
+      .select()
+      .single()
+
+    if (matchError) return res.status(500).json({ error: matchError.message })
+    match = newMatch
+  }
+
+  const { data: updated, error: updateError } = await supabase
+    .from('connection_requests')
+    .update({ status: 'accepted', match_id: match.id, responded_at: new Date().toISOString() })
+    .eq('id', id)
+    .select()
+    .single()
+
+  if (updateError) return res.status(500).json({ error: updateError.message })
+
+  return res.json({ request: updated, match })
+})
+
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`)
 })
