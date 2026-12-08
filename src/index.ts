@@ -27,6 +27,9 @@ const isCompatible = (a: Profile, b: Profile) =>
   a.available_from <= b.available_to &&
   a.available_to >= b.available_from
 
+// UTC timezone
+const withZone = (t: string) => (/(Z|[+-]\d\d:?\d\d)$/.test(t) ? t : `${t}Z`)
+
 // Find an existing match between two users, in either direction
 const findMatch = async (a: string, b: string) => {
   const { data } = await supabase
