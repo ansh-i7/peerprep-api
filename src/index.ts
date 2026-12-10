@@ -504,6 +504,81 @@ app.get('/availability-count', async (req, res) => {
   return res.json({ count: count ?? 0 })
 })
 
+// Everything the chat sidebar needs in one request
+app.get('/conversations/:userId', async (req, res) => {
+  const { userId } = req.params
+
+  const { data: myProfile } = await supabase
+    .from('profiles')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle()
+
+  if (!myProfile) {
+    return res.status(404).json({ error: 'Profile not found' })
+  }
+
+  const { data: allMatches, error: matchError } = await supabase
+    .from('matches')
+    .select('*')
+    .or(`user_a.eq.${userId},user_b.eq.${userId}`)
+    .order('created_at', { ascending: false })
+    .limit(60)
+
+  if (matchError) return res.status(500).json({ error: matchError.message })
+
+  // One conversation per partner: their newest match
+  const seen = new Set<string>()
+  const chosen: { match: any; partnerId: string }[] = []
+  for (const m of allMatches ?? []) {
+    const partnerId = m.user_a === userId ? m.user_b : m.user_a
+    if (seen.has(partnerId)) continue
+    seen.add(partnerId)
+    chosen.push({ match: m, partnerId })
+    if (chosen.length === 30) break
+  }
+
+  // For the navbar's Requests count
+  const { count: pending } = await supabase
+    .from('connection_requests')
+    .select('id', { count: 'exact', head: true })
+    .eq('to_user', userId)
+    .eq('status', 'pending')
+
+  if (chosen.length === 0) {
+    return res.json({ profile: myProfile, conversations: [], pendingRequests: pending ?? 0 })
+  }
+
+  const { data: partners } = await supabase
+    .from('profiles')
+    .select('*')
+    .in('id', chosen.map((c) => c.partnerId))
+
+  const conversations = await Promise.all(
+    chosen.map(async ({ match, partnerId }) => {
+      const partner = partners?.find((p) => p.id === partnerId) ?? null
+
+      const { data: last } = await supabase
+        .from('messages')
+        .select('content, sender_id, created_at')
+        .eq('match_id', match.id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
+      return {
+        match: { ...match, created_at: withZone(match.created_at) },
+        partner,
+        // still compatible with the current profiles?
+        active: partner ? isCompatible(myProfile, partner) : false,
+        last_message: last ? { ...last, created_at: withZone(last.created_at) } : null,
+      }
+    })
+  )
+
+  return res.json({ profile: myProfile, conversations, pendingRequests: pending ?? 0 })
+})
+
 const PORT = process.env.PORT || 4000
 
 app.listen(PORT, () => {
