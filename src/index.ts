@@ -470,6 +470,40 @@ app.get('/dashboard/:userId', async (req, res) => {
   })
 })
 
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
+
+// How many available people match this subject, date and time window (a count only, no names)
+app.get('/availability-count', async (req, res) => {
+  const userId = str(req.query.user_id)
+  const subject = str(req.query.subject)
+  const date = str(req.query.date)
+  const from = str(req.query.from)
+  const to = str(req.query.to)
+
+  if (!subject.trim() || !date || !from || !to) {
+    return res.status(400).json({ error: 'subject, date, from and to are required' })
+  }
+
+  // Same normalization as the subject_key column in the database
+  const key = subject.trim().replace(/\s+/g, ' ').toLowerCase()
+
+  let query = supabase
+    .from('profiles')
+    .select('id', { count: 'exact', head: true })
+    .eq('subject_key', key)
+    .eq('available_date', date)
+    .eq('status', 'available')
+    .lte('available_from', to)
+    .gte('available_to', from)
+
+  if (userId) query = query.neq('id', userId)
+
+  const { count, error } = await query
+  if (error) return res.status(500).json({ error: error.message })
+
+  return res.json({ count: count ?? 0 })
+})
+
 const PORT = process.env.PORT || 4000
 
 app.listen(PORT, () => {
