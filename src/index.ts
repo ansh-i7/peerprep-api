@@ -42,6 +42,17 @@ const findMatch = async (a: string, b: string) => {
   return data
 }
 
+// Return the match only if this user is one of its two people
+const getMatchIfMember = async (matchId: string, userId: string) => {
+  const { data } = await supabase
+    .from('matches')
+    .select('*')
+    .eq('id', matchId)
+    .or(`user_a.eq.${userId},user_b.eq.${userId}`)
+    .maybeSingle()
+  return data
+}
+
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'PeerPrep API is running' })
 })
@@ -186,9 +197,6 @@ app.post('/messages', async (req, res) => {
 
   return res.json({ message: data })
 })
-
-
-//connection approval/decline
 
 // Send a connection request
 app.post('/requests', async (req, res) => {
