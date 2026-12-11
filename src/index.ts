@@ -137,7 +137,7 @@ app.get('/candidates/:userId', async (req, res) => {
     .filter((p) => !seen.has(p.id))
     .map((p) => ({ ...p, request_state: requestState(p.id) }))
 
-    return res.json({ busy: false, matches, candidates, incomingCount, profile: myProfile })
+  return res.json({ busy: false, matches, candidates, incomingCount, profile: myProfile })
 })
 
 app.get('/messages/:matchId', async (req, res) => {
