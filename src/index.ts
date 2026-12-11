@@ -6,7 +6,14 @@ import { supabase } from './supabase'
 dotenv.config()
 
 const app = express()
-app.use(cors())
+
+// Comma-separated list of allowed frontend origins.
+const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean)
+
+app.use(cors(allowedOrigins.length > 0 ? { origin: allowedOrigins } : undefined))
 app.use(express.json())
 
 type Profile = {
@@ -27,8 +34,10 @@ const isCompatible = (a: Profile, b: Profile) =>
   a.available_from <= b.available_to &&
   a.available_to >= b.available_from
 
-// UTC timezone
+// UTC
 const withZone = (t: string) => (/(Z|[+-]\d\d:?\d\d)$/.test(t) ? t : `${t}Z`)
+
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
 
 // Find an existing match between two users, in either direction
 const findMatch = async (a: string, b: string) => {
@@ -53,7 +62,6 @@ const getMatchIfMember = async (matchId: string, userId: string) => {
   return data
 }
 
-// Reads the Supabase access token, asks Supabase who it belongs to, and saves that user id
 const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
   const header = req.headers.authorization ?? ''
   const token = header.startsWith('Bearer ') ? header.slice(7) : ''
@@ -79,8 +87,11 @@ app.get('/', (req, res) => {
   res.json({ message: 'PeerPrep API — see /health for status' })
 })
 
-app.get('/candidates/:userId', async (req, res) => {
-  const { userId } = req.params
+app.use(requireAuth)
+
+// People the user can connect with, plus existing matches
+app.get('/candidates', async (req, res) => {
+  const userId = res.locals.userId as string
 
   const { data: myProfile, error: myError } = await supabase
     .from('profiles')
@@ -92,7 +103,6 @@ app.get('/candidates/:userId', async (req, res) => {
     return res.status(404).json({ error: 'Profile not found' })
   }
 
-  // Existing matches, newest first
   const { data: pastMatches } = await supabase
     .from('matches')
     .select('*')
@@ -110,7 +120,7 @@ app.get('/candidates/:userId', async (req, res) => {
     partnerProfiles = data ?? []
   }
 
-  // Keep only matches that are still compatible, one per partner
+  // Keep only matches that are still compatible one per partner
   const seen = new Set<string>()
   const matches: { match: any; partner: Profile }[] = []
   for (const m of pastMatches ?? []) {
@@ -143,7 +153,7 @@ app.get('/candidates/:userId', async (req, res) => {
     return 'none'
   }
 
-  // A busy user sees existing matches but no new people
+  // busy user sees existing matches but no new people
   if (myProfile.status === 'busy') {
     return res.json({ busy: true, matches, candidates: [], incomingCount, profile: myProfile })
   }
@@ -169,59 +179,13 @@ app.get('/candidates/:userId', async (req, res) => {
   return res.json({ busy: false, matches, candidates, incomingCount, profile: myProfile })
 })
 
-app.get('/messages/:matchId', async (req, res) => {
-  const { matchId } = req.params
-  const { since } = req.query
-
-  if (since && Number.isNaN(Date.parse(since as string))) {
-    return res.status(400).json({ error: 'since must be a valid timestamp' })
-  }
-
-  let query = supabase
-    .from('messages')
-    .select('*')
-    .eq('match_id', matchId)
-    .order('created_at', { ascending: true })
-
-  if (since) {
-    query = query.gt('created_at', since as string)
-  }
-
-  const { data, error } = await query
-
-  if (error) {
-    return res.status(500).json({ error: error.message })
-  }
-
-  return res.json({ messages: data })
-})
-
-app.post('/messages', async (req, res) => {
-  const { match_id, sender_id, content } = req.body
-
-  if (!match_id || !sender_id || !content || !content.trim()) {
-    return res.status(400).json({ error: 'match_id, sender_id, and content are required' })
-  }
-
-  const { data, error } = await supabase
-    .from('messages')
-    .insert({ match_id, sender_id, content: content.trim() })
-    .select()
-    .single()
-
-  if (error) {
-    return res.status(500).json({ error: error.message })
-  }
-
-  return res.json({ message: data })
-})
-
 // Send a connection request
 app.post('/requests', async (req, res) => {
-  const { from_user, to_user } = req.body
+  const from_user = res.locals.userId as string
+  const to_user = str(req.body?.to_user)
 
-  if (!from_user || !to_user || from_user === to_user) {
-    return res.status(400).json({ error: 'from_user and a different to_user are required' })
+  if (!to_user || from_user === to_user) {
+    return res.status(400).json({ error: 'A different to_user is required' })
   }
 
   const { data: profiles, error: profError } = await supabase
@@ -240,7 +204,7 @@ app.post('/requests', async (req, res) => {
     return res.status(409).json({ error: 'This person is no longer available for your subject, date and time' })
   }
 
-  // Already matched? Just return the match
+  // Already matched then just return the match
   const existingMatch = await findMatch(from_user, to_user)
   if (existingMatch) return res.json({ match: existingMatch })
 
@@ -254,7 +218,6 @@ app.post('/requests', async (req, res) => {
   const sameDirection = existingReqs?.find((r) => r.from_user === from_user)
   const reverse = existingReqs?.find((r) => r.from_user === to_user)
 
-  // They already requested me: sending one back counts as accepting theirs
   if (reverse && reverse.status === 'pending') {
     const { data: newMatch, error: matchError } = await supabase
       .from('matches')
@@ -291,9 +254,9 @@ app.post('/requests', async (req, res) => {
   return res.status(201).json({ request })
 })
 
-// List all requests for a user, with the other person's profile
-app.get('/requests/:userId', async (req, res) => {
-  const { userId } = req.params
+// List all requests for the logged-in user with the other person's profile
+app.get('/requests', async (req, res) => {
+  const userId = res.locals.userId as string
 
   const { data: rows, error } = await supabase
     .from('connection_requests')
@@ -329,13 +292,14 @@ app.get('/requests/:userId', async (req, res) => {
   })
 })
 
-// Accept or decline a request (only the receiver can)
+// Accept or decline a request 
 app.patch('/requests/:id', async (req, res) => {
+  const userId = res.locals.userId as string
   const { id } = req.params
-  const { user_id, action } = req.body
+  const action = str(req.body?.action)
 
-  if (!user_id || !['accept', 'decline'].includes(action)) {
-    return res.status(400).json({ error: 'user_id and action (accept or decline) are required' })
+  if (!['accept', 'decline'].includes(action)) {
+    return res.status(400).json({ error: 'action must be accept or decline' })
   }
 
   const { data: request } = await supabase
@@ -345,7 +309,7 @@ app.patch('/requests/:id', async (req, res) => {
     .maybeSingle()
 
   if (!request) return res.status(404).json({ error: 'Request not found' })
-  if (request.to_user !== user_id) {
+  if (request.to_user !== userId) {
     return res.status(403).json({ error: 'Only the person who received the request can respond' })
   }
   if (request.status !== 'pending') {
@@ -406,8 +370,8 @@ app.patch('/requests/:id', async (req, res) => {
 })
 
 // Everything the dashboard needs in one request
-app.get('/dashboard/:userId', async (req, res) => {
-  const { userId } = req.params
+app.get('/dashboard', async (req, res) => {
+  const userId = res.locals.userId as string
 
   const { data: myProfile } = await supabase
     .from('profiles')
@@ -469,7 +433,7 @@ app.get('/dashboard/:userId', async (req, res) => {
     (r) => r.to_user === userId && r.status === 'pending'
   ).length
 
-  // Recent activity, newest first
+  // Recent activity newest first
   const activity = (reqs ?? [])
     .map((r) => {
       const incoming = r.to_user === userId
@@ -496,43 +460,9 @@ app.get('/dashboard/:userId', async (req, res) => {
   })
 })
 
-const str = (v: unknown) => (typeof v === 'string' ? v : '')
-
-// How many available people match this subject, date and time window (a count only, no names)
-app.get('/availability-count', async (req, res) => {
-  const userId = str(req.query.user_id)
-  const subject = str(req.query.subject)
-  const date = str(req.query.date)
-  const from = str(req.query.from)
-  const to = str(req.query.to)
-
-  if (!subject.trim() || !date || !from || !to) {
-    return res.status(400).json({ error: 'subject, date, from and to are required' })
-  }
-
-  // Same normalization as the subject_key column in the database
-  const key = subject.trim().replace(/\s+/g, ' ').toLowerCase()
-
-  let query = supabase
-    .from('profiles')
-    .select('id', { count: 'exact', head: true })
-    .eq('subject_key', key)
-    .eq('available_date', date)
-    .eq('status', 'available')
-    .lte('available_from', to)
-    .gte('available_to', from)
-
-  if (userId) query = query.neq('id', userId)
-
-  const { count, error } = await query
-  if (error) return res.status(500).json({ error: error.message })
-
-  return res.json({ count: count ?? 0 })
-})
-
 // Everything the chat sidebar needs in one request
-app.get('/conversations/:userId', async (req, res) => {
-  const { userId } = req.params
+app.get('/conversations', async (req, res) => {
+  const userId = res.locals.userId as string
 
   const { data: myProfile } = await supabase
     .from('profiles')
@@ -605,9 +535,103 @@ app.get('/conversations/:userId', async (req, res) => {
   return res.json({ profile: myProfile, conversations, pendingRequests: pending ?? 0 })
 })
 
+// How many available people match this subject, date and time window (a count only, no names)
+app.get('/availability-count', async (req, res) => {
+  const userId = res.locals.userId as string
+  const subject = str(req.query.subject)
+  const date = str(req.query.date)
+  const from = str(req.query.from)
+  const to = str(req.query.to)
+
+  if (!subject.trim() || !date || !from || !to) {
+    return res.status(400).json({ error: 'subject, date, from and to are required' })
+  }
+
+  // Same normalization as the subject_key column in the database
+  const key = subject.trim().replace(/\s+/g, ' ').toLowerCase()
+
+  const { count, error } = await supabase
+    .from('profiles')
+    .select('id', { count: 'exact', head: true })
+    .eq('subject_key', key)
+    .eq('available_date', date)
+    .eq('status', 'available')
+    .lte('available_from', to)
+    .gte('available_to', from)
+    .neq('id', userId)
+
+  if (error) return res.status(500).json({ error: error.message })
+
+  return res.json({ count: count ?? 0 })
+})
+
+// Send a message 
+app.post('/messages', async (req, res) => {
+  const userId = res.locals.userId as string
+  const matchId = str(req.body?.match_id)
+  const content = str(req.body?.content).trim()
+
+  if (!matchId || !content) {
+    return res.status(400).json({ error: 'match_id and content are required' })
+  }
+  if (content.length > 1000) {
+    return res.status(400).json({ error: 'Message is too long (1000 characters max)' })
+  }
+
+  const match = await getMatchIfMember(matchId, userId)
+  if (!match) {
+    return res.status(404).json({ error: 'Conversation not found' })
+  }
+
+  const { data, error } = await supabase
+    .from('messages')
+    .insert({ match_id: matchId, sender_id: userId, content })
+    .select()
+    .single()
+
+  if (error) {
+    return res.status(500).json({ error: error.message })
+  }
+
+  return res.json({ message: data })
+})
+
+// Read messages (only for the two people in the match)
+app.get('/messages/:matchId', async (req, res) => {
+  const userId = res.locals.userId as string
+  const { matchId } = req.params
+  const since = str(req.query.since)
+
+  if (since && Number.isNaN(Date.parse(since))) {
+    return res.status(400).json({ error: 'since must be a valid timestamp' })
+  }
+
+  const match = await getMatchIfMember(matchId, userId)
+  if (!match) {
+    return res.status(404).json({ error: 'Conversation not found' })
+  }
+
+  let query = supabase
+    .from('messages')
+    .select('*')
+    .eq('match_id', matchId)
+    .order('created_at', { ascending: true })
+
+  if (since) {
+    query = query.gt('created_at', since)
+  }
+
+  const { data, error } = await query
+
+  if (error) {
+    return res.status(500).json({ error: error.message })
+  }
+
+  return res.json({ messages: data })
+})
+
 const PORT = process.env.PORT || 4000
 
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`)
 })
-
