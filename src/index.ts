@@ -75,6 +75,12 @@ const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
     return res.status(401).json({ error: 'Invalid or expired token' })
   }
 
+  // Only verified Gmail accounts may use the API
+  const email = (data.user.email ?? '').toLowerCase()
+  if (!data.user.email_confirmed_at || !email.endsWith('@gmail.com')) {
+    return res.status(403).json({ error: 'A verified Gmail account is required' })
+  }
+
   res.locals.userId = data.user.id
   next()
 }
