@@ -81,6 +81,12 @@ const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
     return res.status(403).json({ error: 'A verified Gmail account is required' })
   }
 
+    // Only accounts created through Google are allowed
+    const providers: string[] = data.user.app_metadata?.providers ?? []
+    if (!providers.includes('google')) {
+      return res.status(403).json({ error: 'Sign up with Google first' })
+    }
+
   res.locals.userId = data.user.id
   next()
 }
