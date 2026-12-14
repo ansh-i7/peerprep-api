@@ -639,7 +639,49 @@ app.get('/messages/:matchId', async (req, res) => {
     return res.status(500).json({ error: error.message })
   }
 
-  return res.json({ messages: data })
+  // How far the other person has read, so the sender can show "Seen"
+  const partnerLastRead =
+    match.user_a === userId ? match.user_b_last_read : match.user_a_last_read
+
+  return res.json({ messages: data, partner_last_read_at: partnerLastRead ?? null })
+})
+
+// Mark everything in this conversation as read by the logged-in user
+app.post('/messages/:matchId/read', async (req, res) => {
+  const userId = res.locals.userId as string
+  const { matchId } = req.params
+
+  const match = await getMatchIfMember(matchId, userId)
+  if (!match) {
+    return res.status(404).json({ error: 'Conversation not found' })
+  }
+
+  // Newest message, using the database's own timestamp.
+  const { data: latest, error } = await supabase
+    .from('messages')
+    .select('created_at')
+    .eq('match_id', matchId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (error) return res.status(500).json({ error: error.message })
+  if (!latest) return res.json({ read_at: null })
+
+  const column = match.user_a === userId ? 'user_a_last_read' : 'user_b_last_read'
+  const current = match[column] as string | null
+
+  // The pointer only ever moves forward
+  if (!current || Date.parse(withZone(latest.created_at)) > Date.parse(withZone(current))) {
+    const { error: updateError } = await supabase
+      .from('matches')
+      .update({ [column]: latest.created_at })
+      .eq('id', matchId)
+
+    if (updateError) return res.status(500).json({ error: updateError.message })
+  }
+
+  return res.json({ read_at: latest.created_at })
 })
 
 const PORT = process.env.PORT || 4000
