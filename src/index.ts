@@ -1,11 +1,14 @@
 import express, { Request, Response, NextFunction } from 'express'
+import { createServer } from 'node:http'
 import cors from 'cors'
 import dotenv from 'dotenv'
+import { Server } from 'socket.io'
 import { supabase } from './supabase'
 
 dotenv.config()
 
 const app = express()
+const httpServer = createServer(app)
 
 // Comma-separated list of allowed frontend origins.
 const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? '')
@@ -15,6 +18,9 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? '')
 
 app.use(cors(allowedOrigins.length > 0 ? { origin: allowedOrigins } : undefined))
 app.use(express.json())
+const io = new Server(httpServer, {
+  cors: allowedOrigins.length > 0 ? { origin: allowedOrigins } : undefined,
+})
 
 type Profile = {
   id: string
@@ -90,6 +96,52 @@ const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
   res.locals.userId = data.user.id
   next()
 }
+
+const verifySocketToken = async (token: string) => {
+  if (!token) throw new Error('Missing access token')
+  const { data, error } = await supabase.auth.getUser(token)
+  if (error || !data.user) throw new Error('Invalid or expired token')
+
+  const email = (data.user.email ?? '').toLowerCase()
+  if (!data.user.email_confirmed_at || !email.endsWith('@gmail.com')) {
+    throw new Error('A verified Gmail account is required')
+  }
+
+  const providers: string[] = data.user.app_metadata?.providers ?? []
+  if (!providers.includes('google')) throw new Error('Sign up with Google first')
+  return data.user.id
+}
+
+io.use(async (socket, next) => {
+  try {
+    const token = typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : ''
+    socket.data.userId = await verifySocketToken(token)
+    next()
+  } catch (error) {
+    next(new Error(error instanceof Error ? error.message : 'Invalid access token'))
+  }
+})
+
+io.on('connection', (socket) => {
+  socket.on('conversation:join', async (payload: { matchId?: unknown }, acknowledge?: (result: { ok: boolean; error?: string }) => void) => {
+    const matchId = str(payload?.matchId)
+    if (!matchId) return acknowledge?.({ ok: false, error: 'matchId is required' })
+
+    try {
+      const match = await getMatchIfMember(matchId, socket.data.userId as string)
+      if (!match) return acknowledge?.({ ok: false, error: 'Conversation not found' })
+      await socket.join(`match:${matchId}`)
+      acknowledge?.({ ok: true })
+    } catch {
+      acknowledge?.({ ok: false, error: 'Could not join conversation' })
+    }
+  })
+
+  socket.on('conversation:leave', (payload: { matchId?: unknown }) => {
+    const matchId = str(payload?.matchId)
+    if (matchId) void socket.leave(`match:${matchId}`)
+  })
+})
 
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'PeerPrep API is running' })
@@ -605,6 +657,7 @@ app.post('/messages', async (req, res) => {
     return res.status(500).json({ error: error.message })
   }
 
+  io.to(`match:${matchId}`).emit('message:created', { message: data })
   return res.json({ message: data })
 })
 
@@ -681,11 +734,16 @@ app.post('/messages/:matchId/read', async (req, res) => {
     if (updateError) return res.status(500).json({ error: updateError.message })
   }
 
+  io.to(`match:${matchId}`).emit('conversation:read', {
+    matchId,
+    userId,
+    readAt: latest.created_at,
+  })
   return res.json({ read_at: latest.created_at })
 })
 
 const PORT = process.env.PORT || 4000
 
-app.listen(PORT, () => {
+httpServer.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`)
 })
