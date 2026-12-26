@@ -528,22 +528,32 @@ app.get('/dashboard', async (req, res) => {
 app.get('/conversations', async (req, res) => {
   const userId = res.locals.userId as string
 
-  const { data: myProfile } = await supabase
-    .from('profiles')
-    .select('*')
-    .eq('id', userId)
-    .maybeSingle()
+  const [profileResult, matchResult, pendingResult] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', userId)
+      .maybeSingle(),
+    supabase
+      .from('matches')
+      .select('*')
+      .or(`user_a.eq.${userId},user_b.eq.${userId}`)
+      .order('created_at', { ascending: false })
+      .limit(60),
+    supabase
+      .from('connection_requests')
+      .select('id', { count: 'exact', head: true })
+      .eq('to_user', userId)
+      .eq('status', 'pending'),
+  ])
+
+  const myProfile = profileResult.data
 
   if (!myProfile) {
     return res.status(404).json({ error: 'Profile not found' })
   }
 
-  const { data: allMatches, error: matchError } = await supabase
-    .from('matches')
-    .select('*')
-    .or(`user_a.eq.${userId},user_b.eq.${userId}`)
-    .order('created_at', { ascending: false })
-    .limit(60)
+  const { data: allMatches, error: matchError } = matchResult
 
   if (matchError) return res.status(500).json({ error: matchError.message })
 
@@ -558,33 +568,34 @@ app.get('/conversations', async (req, res) => {
     if (chosen.length === 30) break
   }
 
-  // For the navbar's Requests count
-  const { count: pending } = await supabase
-    .from('connection_requests')
-    .select('id', { count: 'exact', head: true })
-    .eq('to_user', userId)
-    .eq('status', 'pending')
+  const pending = pendingResult.count
 
   if (chosen.length === 0) {
     return res.json({ profile: myProfile, conversations: [], pendingRequests: pending ?? 0 })
   }
 
-  const { data: partners } = await supabase
-    .from('profiles')
-    .select('*')
-    .in('id', chosen.map((c) => c.partnerId))
+  const [partnerResult, lastMessageResults] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('*')
+      .in('id', chosen.map((c) => c.partnerId)),
+    Promise.all(
+      chosen.map(({ match }) =>
+        supabase
+          .from('messages')
+          .select('content, sender_id, created_at')
+          .eq('match_id', match.id)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+      )
+    ),
+  ])
+  const partners = partnerResult.data
 
-  const conversations = await Promise.all(
-    chosen.map(async ({ match, partnerId }) => {
+  const conversations = chosen.map(({ match, partnerId }, index) => {
       const partner = partners?.find((p) => p.id === partnerId) ?? null
-
-      const { data: last } = await supabase
-        .from('messages')
-        .select('content, sender_id, created_at')
-        .eq('match_id', match.id)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle()
+      const last = lastMessageResults[index].data
 
       return {
         match: { ...match, created_at: withZone(match.created_at) },
@@ -593,8 +604,7 @@ app.get('/conversations', async (req, res) => {
         active: partner ? isCompatible(myProfile, partner) : false,
         last_message: last ? { ...last, created_at: withZone(last.created_at) } : null,
       }
-    })
-  )
+  })
 
   return res.json({ profile: myProfile, conversations, pendingRequests: pending ?? 0 })
 })
